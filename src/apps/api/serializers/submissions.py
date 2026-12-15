@@ -1,4 +1,3 @@
-import asyncio
 from os.path import basename
 
 from django.core.cache import cache
@@ -31,6 +30,8 @@ class SubmissionSerializer(serializers.ModelSerializer):
     auto_run = serializers.SerializerMethodField(read_only=True)
     can_make_submissions_public = serializers.SerializerMethodField(read_only=True)
     participant_group_name = serializers.SerializerMethodField(read_only=True)
+    failure_title = serializers.SerializerMethodField(read_only=True)
+    failure_message = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = Submission
@@ -44,6 +45,9 @@ class SubmissionSerializer(serializers.ModelSerializer):
             'is_specific_task_re_run',
             'status',
             'status_details',
+            'failure_type',
+            'failure_title',
+            'failure_message',
             'owner',
             'has_children',
             'parent',
@@ -69,6 +73,35 @@ class SubmissionSerializer(serializers.ModelSerializer):
             'leaderboard',
             'on_leaderboard',
         )
+
+    def get_failure_title(self, instance):
+        return instance.failure_summary()[0] if instance.status == Submission.FAILED else None
+
+    def get_failure_message(self, instance):
+        return instance.failure_summary()[1] if instance.status == Submission.FAILED else None
+
+    def _viewer_is_organizer(self, instance):
+        # A list holds the submissions of few competitions, so remember the answer instead of asking for every row
+        user = self.context['request'].user
+        cache = self.context.setdefault('_organizer_by_competition', {})
+        key = (instance.phase.competition_id, user.pk)
+        if key not in cache:
+            cache[key] = instance.phase.competition.user_has_admin_permission(user)
+        return cache[key]
+
+    def to_representation(self, instance):
+        representation = super().to_representation(instance)
+        # `status_details` of a failed submission can hold tracebacks, host names or paths, which only organizers get.
+        # Everyone else gets the plain explanation (`failure_message`). The Human in the Loop messages are meant for all.
+        details = representation.get('status_details')
+        if (
+            instance.status == Submission.FAILED
+            and details
+            and 'Human in the Loop' not in details
+            and not self._viewer_is_organizer(instance)
+        ):
+            representation['status_details'] = instance.failure_summary()[1]
+        return representation
 
     def get_filename(self, instance):
         if instance.data and instance.data.data_file:
@@ -129,6 +162,7 @@ class SubmissionCreationSerializer(DefaultUserCreateMixin, serializers.ModelSeri
             'phase',
             'status',
             'status_details',
+            'failure_type',
             'filename',
             'description',
             'secret',
@@ -167,21 +201,51 @@ class SubmissionCreationSerializer(DefaultUserCreateMixin, serializers.ModelSeri
 
         return sub
 
+    @staticmethod
+    def validate_fact_sheet_answers_for(fact_sheet, answers):
+        """
+        The answers must be given for exactly the questions of the competition's fact sheet, and every required
+        question must be answered. A required checkbox must be ticked (for confirmations such as "I followed the
+        rules"), a text answer must not be blank, and a selection must be one of its choices.
+        """
+        if not fact_sheet:
+            return
+        if not answers:
+            required = [question.get('title') or key for key, question in fact_sheet.items()
+                        if question.get('is_required') == 'true']
+            if required:
+                raise ValidationError(f'Please answer the fact sheet questions: {", ".join(required)}')
+            return
+        if not isinstance(answers, dict):
+            raise ValidationError('The fact sheet answers must be a JSON object')
+        if set(answers.keys()) != set(fact_sheet.keys()):
+            raise ValidationError("Fact Sheet keys do not match Answer keys")
+        for key, value in answers.items():
+            question = fact_sheet[key]
+            title = question.get('title') or key
+            required = question.get('is_required') == 'true'
+            if question.get('type') == 'checkbox':
+                if not isinstance(value, bool):
+                    raise ValidationError(f'{title}: the answer must be true or false')
+                if required and not value:
+                    raise ValidationError(f'{title}: this box must be ticked')
+                continue
+            if not isinstance(value, str):
+                raise ValidationError(f'{title}: the answer must be text')
+            choices = question.get('selection')
+            if question.get('type') == 'select' and choices and value not in choices:
+                raise ValidationError(f'{title}: "{value}" is not one of the choices ({", ".join(c for c in choices if c)})')
+            if required and not value.strip():
+                raise ValidationError(f'{title} requires an answer')
+
     def validate(self, attrs):
         data = super().validate(attrs)
 
-        if attrs.get('fact_sheet_answers'):
-            fact_sheet_answers = data['fact_sheet_answers']
-            fact_sheet = data['phase'].competition.fact_sheet
-            if set(fact_sheet_answers.keys()) != set(fact_sheet.keys()):
-                raise ValidationError("Fact Sheet keys do not match Answer keys")
-            for key, value in fact_sheet_answers.items():
-                if not fact_sheet[key] and not isinstance(value, str):
-                    raise ValidationError(f'{value} should be string not {type(value)}')
-                elif value not in fact_sheet[key]['selection'] and fact_sheet[key]['selection']:
-                    raise ValidationError(f'{key}: {value} is not a valid selection from {fact_sheet[key]}')
-                elif not value and fact_sheet[key]['is_required'] == 'true' and not isinstance(value, bool):
-                    raise ValidationError(f'{fact_sheet[key]["title"]}({key}) requires an answer')
+        # Checked on every new submission (answers missing altogether must not skip the required questions) and
+        # whenever the answers are changed; status updates from the compute worker do not touch them
+        if not self.instance or 'fact_sheet_answers' in attrs:
+            phase = data.get('phase') or self.instance.phase
+            self.validate_fact_sheet_answers_for(phase.competition.fact_sheet, attrs.get('fact_sheet_answers'))
 
         if attrs.get('tasks'):
             if not all(_ in attrs['phase'].tasks.all() for _ in attrs['tasks']):
@@ -224,25 +288,27 @@ class SubmissionCreationSerializer(DefaultUserCreateMixin, serializers.ModelSeri
         if "task" in validated_data:
             raise PermissionDenied("Task of a submission cannot be update")
 
+        # A submission that is not failed has no failure type (it may have failed before and been started again)
+        if validated_data.get("status") and validated_data["status"] != Submission.FAILED:
+            validated_data["failure_type"] = None
+
         # Update status if it is there in validated data
         if "status" in validated_data:
             # Received a status update, let the frontend know
+            from asgiref.sync import async_to_sync
             from channels.layers import get_channel_layer
             channel_layer = get_channel_layer()
 
-            try:
-                loop = asyncio.get_event_loop()
-            except RuntimeError:
-                loop = asyncio.new_event_loop()
-
-            loop.run_until_complete(channel_layer.group_send(f"submission_listening_{submission.owner.pk}", {
+            # async_to_sync runs this on the server's existing event loop. The old code created a new event
+            # loop on every status update and never closed it, leaking one Redis connection each time.
+            async_to_sync(channel_layer.group_send)(f"submission_listening_{submission.owner.pk}", {
                 'type': 'submission.message',
                 'text': {
                     "kind": "status_update",
                     "status": validated_data["status"],
                 },
                 'submission_id': submission.id,
-            }))
+            })
 
         if validated_data.get('status') == Submission.RUNNING and self.instance.parent is not None and self.instance.parent.status is not Submission.RUNNING:
             self.instance.parent.status = Submission.RUNNING

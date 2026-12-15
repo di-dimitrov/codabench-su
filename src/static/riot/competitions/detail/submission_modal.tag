@@ -1,9 +1,38 @@
 <submission-modal>
     <div class="ui large green pointing menu">
+        <div class="submission-modal item" data-tab="{admin_: submission.admin}error" show="{submission.status === 'Failed'}">ERROR</div>
         <div class="active submission-modal item" data-tab="{admin_: submission.admin}downloads">DOWNLOADS</div>
         <div class="submission-modal item" data-tab="{admin_: submission.admin}logs" show="{!opts.hide_output}">LOGS</div>
         <div class="submission-modal item" data-tab="{admin_: submission.admin}graph" show="{!opts.hide_output && opts.show_visualization}">VISUALIZATION</div>
         <div class="submission-modal item" data-tab="{admin_: submission.admin}fact_sheet">FACT SHEET ANSWERS</div>
+    </div>
+    <!-- Error: why the submission failed -->
+    <div class="ui tab modal-tab" data-tab="{admin_: submission.admin}error" if="{submission.status === 'Failed'}">
+        <div class="ui relaxed centered grid">
+            <div class="ui fifteen wide column">
+                <div class="ui icon {failure_color()} message">
+                    <i class="{failure_icon()} icon"></i>
+                    <div class="content">
+                        <div class="header">{ submission.failure_title || 'Failed' }</div>
+                        <p>{ submission.failure_message || 'The submission failed. Check the logs for details.' }</p>
+                        <p if="{logTabs.length === 0}"><em>{ no_logs_message() }</em></p>
+                    </div>
+                </div>
+                <div if="{opts.admin && submission.status_details}">
+                    <h4 class="ui header">
+                        Technical details
+                        <div class="sub header">Only organizers can see this. It is what the platform or the compute worker reported.</div>
+                    </h4>
+                    <pre class="technical-details">{ submission.status_details }</pre>
+                    <button type="button" class="ui mini basic button" onclick="{ copy_details }">
+                        <i class="copy icon"></i> Copy
+                    </button>
+                </div>
+                <p if="{!opts.admin}">
+                    If you need help, contact the organizers and give them the submission ID ({ submission.id }).
+                </p>
+            </div>
+        </div>
     </div>
     <!-- Downloads -->
     <div class="ui tab active modal-tab" data-tab="{admin_: submission.admin}downloads">
@@ -40,21 +69,21 @@
     <div class="ui tab modal-tab" data-tab="{admin_: submission.admin}logs" hide="{opts.hide_output}">
         <div class="ui top attached inverted pointing menu" if="{logTabs.length > 0}" ref="log_tabs_menu">
             <div each="{tab, i in logTabs}"
-                class="submission-modal item {active: tab.fullTabId === activeLogTabId || (!activeLogTabId && i === 0)}"
+                class="submission-modal item {active: tab.fullTabId === activeLogTabId || (!activeLogTabId && i === 0)} {error-log: tab.is_error}"
                 data-tab="{tab.fullTabId}"
                 onclick="{() => activeLogTabId = tab.fullTabId}">
-                {tab.label}
+                <i if="{tab.is_error}" class="exclamation triangle icon"></i>{tab.label}
             </div>
         </div>
         <!-- If no logs -->
         <div class="ui bottom attached inverted segment tab log active" if="{logTabs.length === 0}">
-            <pre class="empty">No logs available for this submission.</pre>
+            <pre class="empty">{ no_logs_message() }</pre>
         </div>
         <!-- Dynamic tabs -->
         <div each="{tab, i in logTabs}"
             class="ui bottom attached inverted segment tab log {active: tab.fullTabId === activeLogTabId || (!activeLogTabId && i === 0)}"
             data-tab="{tab.fullTabId}">
-            <pre class="{empty: is_empty(tab.content)}">{ show_log(tab.content) }</pre>
+            <pre class="{empty: is_empty(tab.content)} {error-log: tab.is_error}">{ show_log(tab.content) }</pre>
         </div>
     </div>
     <!-- Fact sheet -->
@@ -96,6 +125,50 @@
             return v == null || (typeof v === "string" && v.trim().length === 0)
         }
 
+        // Failed submissions: the colour and icon of the explanation, and why there may be no logs
+        self.failure_color = () => ({
+            platform: 'orange',
+            submission: 'red',
+            program: 'red',
+            scoring: 'purple',
+            time_limit: 'yellow',
+            setup: 'blue',
+        }[self.submission.failure_type] || 'red')
+
+        self.failure_icon = () => ({
+            platform: 'server',
+            submission: 'file archive outline',
+            program: 'bug',
+            scoring: 'calculator',
+            time_limit: 'clock outline',
+            setup: 'wrench',
+        }[self.submission.failure_type] || 'exclamation circle')
+
+        self.no_logs_message = () => {
+            if (self.submission.status !== 'Failed') {
+                return "No logs available for this submission."
+            }
+            if (self.submission.failure_type === 'platform') {
+                return "No logs were produced: the problem happened on the platform before your program could run or " +
+                    "finish, so there was nothing to record."
+            }
+            if (self.submission.failure_type === 'setup') {
+                return "No logs were produced: the submission was not run, because the task is not ready yet."
+            }
+            return "No logs were produced for this submission."
+        }
+
+        self.copy_details = () => {
+            const text = self.submission.status_details || ''
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text)
+                    .then(() => toastr.success('Copied'))
+                    .catch(() => toastr.error('Could not copy, select the text and copy it by hand'))
+            } else {
+                toastr.error('Could not copy, select the text and copy it by hand')
+            }
+        }
+
         // Dynamic tabs state
         self.logTabs = []
 
@@ -117,11 +190,16 @@
                 .filter(t => !self.is_empty(t.content))
                 .map(t => ({
                     ...t,
+                    // stderr logs (keys ending in "err") are shown in red, so errors stand out from normal output
+                    is_error: /err$/.test(t.key),
                     fullTabId: `${prefix}sub_${self.submission.id}_${t.key}`
                 }))
 
             if (!self.activeLogTabId || !self.logTabs.find(t => t.fullTabId === self.activeLogTabId)) {
-                self.activeLogTabId = self.logTabs.length ? self.logTabs[0].fullTabId : null
+                // A failed submission opens on its first error log, where the reason is
+                const first_error = self.submission.status === 'Failed' && self.logTabs.find(t => t.is_error)
+                self.activeLogTabId = first_error ? first_error.fullTabId
+                    : (self.logTabs.length ? self.logTabs[0].fullTabId : null)
             }
         }
 
@@ -213,7 +291,8 @@
             // update
             self.update()
             self.update_submission_details()
-            let path = self.submission.admin ? 'admin_downloads' : 'downloads'
+            let tab = self.submission.status === 'Failed' ? 'error' : 'downloads'
+            let path = self.submission.admin ? 'admin_' + tab : tab
             $('.ui.large.green.pointing.menu .submission-modal.item').tab('change tab', path)
         })
     </script>
@@ -243,6 +322,15 @@
         pre.empty 
             opacity 0.7 
 
+        pre.technical-details
+            background #1b1c1d
+            color white
+            padding 1em
+            max-height 260px
+            overflow auto
+            white-space pre-wrap
+            word-break break-word
+
         .log
             color white
             background #1b1c1d
@@ -250,6 +338,16 @@
         .log textarea
             width 100%
             height 98%
+
+        // Error logs (stderr) in red, normal output stays white
+        .log pre.error-log
+            color #ff8a8a
+
+        .inverted.menu .item.error-log
+            color #ff6b6b !important
+
+        .inverted.menu .active.item.error-log
+            color #ff4d4d !important
 
     </style>
 </submission-modal>

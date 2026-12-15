@@ -99,9 +99,6 @@ class User(AbstractBaseUser, PermissionsMixin):
     rabbitmq_username = models.CharField(max_length=36, null=True, blank=True)
     rabbitmq_password = models.CharField(max_length=36, null=True, blank=True)
 
-    # Robot submissions
-    is_bot = models.BooleanField(default=False)
-
     # Required for social auth and such to create users
     objects = CodabenchUserManager()
 
@@ -237,6 +234,8 @@ class User(AbstractBaseUser, PermissionsMixin):
         self.display_name = None
         self.first_name = None
         self.last_name = None
+        self.team_name = ''
+        self.affiliation = ''
         self.title = None
         self.location = None
         self.biography = None

@@ -78,6 +78,7 @@ OUR_APPS = (
     'forums',
     'announcements',
     'oidc_configurations',
+    'external_competitions',
 )
 INSTALLED_APPS = THIRD_PARTY_APPS + OUR_APPS + ('autoenroll',)
 
@@ -246,6 +247,12 @@ CELERY_RESULT_BACKEND = os.environ.get("REDIS_URL", "redis://redis:6379")
 CELERY_IGNORE_RESULT = False      # Ensure that Celery tracks the state
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_ACCEPT_CONTENT = ('json',)
+# Stuck submissions: one that is still Running this many minutes after the execution time limit of its phase is
+# failed as a platform error (its compute worker most likely stopped responding), and this is how often (in seconds)
+# the check runs. This used to be 24 hours after the time limit, checked once an hour.
+SUBMISSION_STALE_GRACE_MINUTES = int(os.environ.get('SUBMISSION_STALE_GRACE_MINUTES') or 30)
+SUBMISSION_CLEANUP_INTERVAL_SECONDS = int(os.environ.get('SUBMISSION_CLEANUP_INTERVAL_SECONDS') or 300)
+
 CELERY_BEAT_SCHEDULE = {
     'do_phase_migrations': {
         'task': 'competitions.tasks.do_phase_migrations',
@@ -257,7 +264,7 @@ CELERY_BEAT_SCHEDULE = {
     },
     'submission_status_cleanup': {
         'task': 'competitions.tasks.submission_status_cleanup',
-        'schedule': timedelta(seconds=3600)
+        'schedule': timedelta(seconds=SUBMISSION_CLEANUP_INTERVAL_SECONDS)
     },
     'create_storage_analytics_snapshot': {
         'task': 'analytics.tasks.create_storage_analytics_snapshot',
@@ -478,6 +485,11 @@ if STORAGE_IS_GCS:
 
 FILE_UPLOAD_HANDLERS = ("django.core.files.uploadhandler.TemporaryFileUploadHandler",)
 
+# Cache busting for the static files: every static URL gets `?v=<ASSET_VERSION>` (see utils.static_storage).
+# Change the value in `.env` at each deploy so browsers fetch the new JavaScript/CSS instead of their old copy.
+ASSET_VERSION = os.environ.get('ASSET_VERSION', '1')
+STORAGES["staticfiles"] = {"BACKEND": "utils.static_storage.VersionedStaticFilesStorage"}
+
 STATIC_URL = '/static/'
 STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
 STATICFILES_FINDERS = (
@@ -562,8 +574,11 @@ EMAIL_BACKEND = os.environ.get('EMAIL_BACKEND', 'django.core.mail.backends.conso
 EMAIL_HOST = os.environ.get('EMAIL_HOST', 'smtp.sendgrid.net')
 EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER')
 EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD')
-EMAIL_PORT = os.environ.get('EMAIL_PORT', 587)
-EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', True)
+EMAIL_PORT = int(os.environ.get('EMAIL_PORT') or 587)
+# Parsed as a boolean: the string "False" is truthy, so a plain os.environ.get() could never turn TLS off
+EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True').lower() in ('true', '1', 'yes', 'on')
+# Maximum recipients per message when emailing many people at once (all of them are in BCC); providers cap this
+EMAIL_BULK_BATCH_SIZE = int(os.environ.get('EMAIL_BULK_BATCH_SIZE') or 100)
 DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'Codabench <noreply@codabench.org>')
 SERVER_EMAIL = os.environ.get('SERVER_EMAIL', 'noreply@codabench.org')
 
@@ -587,7 +602,25 @@ RERUN_SUBMISSION_LIMIT = os.environ.get('RERUN_SUBMISSION_LIMIT', 30)
 ENABLE_SIGN_UP = os.environ.get('ENABLE_SIGN_UP', 'True').lower() == 'true'
 ENABLE_SIGN_IN = os.environ.get('ENABLE_SIGN_IN', 'True').lower() == 'true'
 
+
+# =============================================================================
+# Enable or disable the External Competitions feature (button, page, API,
+# and the daily fetch task). Off by default - intended for the main instance only.
+# =============================================================================
+EXTERNAL_COMPETITIONS_ENABLED = os.environ.get('EXTERNAL_COMPETITIONS_ENABLED', 'False').lower() == 'true'
+
+if EXTERNAL_COMPETITIONS_ENABLED:
+    CELERY_BEAT_SCHEDULE['fetch_external_competitions'] = {
+        'task': 'external_competitions.tasks.fetch_external_competitions',
+        'schedule': timedelta(days=1),
+    }
+
 # =============================================================================
 # AUTO_ENROLLEMENT OPTIONS
 # =============================================================================
-TASK9_COMPETITION_IDS = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+# Comma-separated competition PKs that share enrollment (see apps/autoenroll). The default is our
+# production set; override with the TASK9_COMPETITION_IDS env var. Empty falls back to matching
+# competition titles by TASK9_TITLE_PREFIX.
+TASK9_COMPETITION_IDS = [
+    int(i) for i in os.environ.get('TASK9_COMPETITION_IDS', '3,4,5,6,7,8,9,10,11,12,13,14').split(',') if i.strip()
+]
